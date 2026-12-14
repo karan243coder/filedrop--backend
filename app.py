@@ -43,12 +43,19 @@ def add_cors_headers(response):
 # 2 GB max per request
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024
 
+# Frontend ("Link expires in" pills) yahi 4 values bhejta hai:
+# 5 Min / 10 Min / 1 Hour / 24 Hours
+# Default 5 minute hai — file link ka standard.
 ALLOWED_EXPIRY = {
+    "300": 300,            # 5 minutes  (default)
+    "600": 600,            # 10 minutes
     "3600": 3600,          # 1 hour
-    "86400": 86400,        # 24 hours
-    "604800": 604800,      # 7 days (default)
-    "2592000": 2592000,    # 30 days
+    "86400": 86400,        # 24 hours  (maximum)
+    # purane links jo 7d / 30d bhejte the — accept karo par 24h par cap karo
+    "604800": 86400,
+    "2592000": 86400,
 }
+DEFAULT_EXPIRY = "300"     # 5 minutes
 
 
 def generate_code(length=8):
@@ -136,8 +143,10 @@ def upload():
     if not files:
         return jsonify({"error": "No files selected."}), 400
 
-    expiry_key = request.form.get("expiry", "604800")
-    expiry_seconds = ALLOWED_EXPIRY.get(expiry_key, 604800)
+    expiry_key = str(request.form.get("expiry", DEFAULT_EXPIRY)).strip()
+    expiry_seconds = ALLOWED_EXPIRY.get(expiry_key)
+    if expiry_seconds is None:
+        expiry_seconds = ALLOWED_EXPIRY[DEFAULT_EXPIRY]
 
     # Generate unique code
     for _ in range(10):

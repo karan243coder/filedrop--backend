@@ -483,7 +483,17 @@ def upload():
     }
     save_meta(code, meta)
 
-    base = (FRONTEND_URL or request.host_url.rstrip("/"))
+    # Link hamesha PUBLIC site ka hona chahiye. Jab frontend /api/* proxy karta
+    # hai to request.host_url Netlify ka hota hai, Render ka nahi — usse galat
+    # link ban sakta hai. Isliye forwarded host ko priority do.
+    fwd_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    fwd_proto = (request.headers.get("X-Forwarded-Proto") or "https").split(",")[0].strip()
+    if FRONTEND_URL:
+        base = FRONTEND_URL
+    elif fwd_host and "onrender.com" not in fwd_host:
+        base = f"{fwd_proto}://{fwd_host}"
+    else:
+        base = request.host_url.rstrip("/")
     link = f"{base}/d/{code}/{secret}"
 
     return jsonify({

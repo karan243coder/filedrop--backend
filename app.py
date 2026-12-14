@@ -75,13 +75,18 @@ def security_headers(response):
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-FileDrop-Key"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["X-Frame-Options"] = "DENY"
+    # X-Frame-Options nahi bhejte — CSP frame-ancestors zyada precise hai
+    # (DENY PDF preview ko bhi block kar deta tha)
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
     # API responses me kabhi cache na ho (expired link cache se na khule)
     if request.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
+
+# Kaun is API ke response ko iframe me frame kar sakta hai (PDF preview ke liye).
+# Sirf aapki website — koi 3rd party nahi.
+FRAME_ANCESTORS = os.environ.get("FRAME_ANCESTORS", "'self' " + " ".join(ALLOWED_ORIGINS))
 
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024     # 2 GB
 app.config["JSON_SORT_KEYS"] = False
@@ -151,6 +156,37 @@ RATE_LIMITS = {
     "delete": (20, 60),
 }
 _buckets = {}
+
+# Temp decrypt quota — disk bomb se bachav
+TEMP_MAX_BYTES = int(os.environ.get("TEMP_MAX_BYTES", 8 * 1024 * 1024 * 1024))   # 8 GB
+_temp_active = {}          # path -> size
+_temp_lock = __import__("threading").Lock()
+
+
+def temp_used():
+    with _temp_lock:
+        return sum(_temp_active.values())
+
+
+def temp_register(path, size):
+    with _temp_lock:
+        _temp_active[path] = size
+
+
+def temp_release(path):
+    with _temp_lock:
+        _temp_active.pop(path, None)
+
+
+def temp_cleanup_stale(max_age=600):
+    """6 minute se purani temp files hatao (crash ke baad bachi ho to)."""
+    now = time.time()
+    for f in Path("/tmp").glob("tmp*"):
+        try:
+            if f.is_file() and now - f.stat().st_mtime > max_age:
+                f.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _client_ip():
@@ -246,14 +282,18 @@ def cleanup_expired():
 
 
 def authorized(meta):
-    """Secret check — query ?k= ya header X-FileDrop-Key."""
-    if not meta:
-        return False
+    """
+    Secret check — query ?k= ya header X-FileDrop-Key.
+    Timing attack se bachav: galat secret par bhi utna hi kaam hota hai.
+    """
     supplied = request.args.get("k") or request.headers.get("X-FileDrop-Key") or ""
-    if not supplied:
-        return False
-    return secrets.compare_digest(hash_secret(supplied, meta.get("code", "")),
-                                  meta.get("secret_hash", ""))
+    expect = (meta or {}).get("secret_hash", "") or "0" * 64
+    try:
+        got = hash_secret(supplied, (meta or {}).get("code", ""))
+    except Exception:
+        got = "0" * 64
+    ok = secrets.compare_digest(got, expect)
+    return bool(meta) and ok and bool(supplied)
 
 
 def safe_stored_name(i, original):
@@ -284,6 +324,16 @@ def encrypt_file(src_path, dst_path):
 
 def decrypt_to_temp(enc_path, suffix=".bin"):
     """Encrypted file ko temp file me decrypt karo (range/preview ke liye)."""
+    # quota: disk bomb se bachav
+    try:
+        need = enc_path.stat().st_size
+    except OSError:
+        need = 0
+    if temp_used() + need > TEMP_MAX_BYTES:
+        temp_cleanup_stale(120)          # pehle purani saaf karo
+        if temp_used() + need > TEMP_MAX_BYTES:
+            raise RuntimeError("server busy")
+
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix, dir="/tmp")
     with open(enc_path, "rb") as fin, tmp as fout:
         if fin.read(4) != MAGIC:
@@ -295,6 +345,7 @@ def decrypt_to_temp(enc_path, suffix=".bin"):
             ln = int.from_bytes(fin.read(4), "big")
             ct = fin.read(ln)
             fout.write(_aes.decrypt(nonce, ct, None))
+    temp_register(tmp.name, need)
     return tmp.name
 
 
@@ -314,7 +365,10 @@ def resolve_file(code, f):
     """
     e = enc_path(code, f)
     if e.exists():
-        return "temp", decrypt_to_temp(e, suffix=Path(f["name"]).suffix[:16] or ".bin")
+        try:
+            return "temp", decrypt_to_temp(e, suffix=Path(f["name"]).suffix[:16] or ".bin")
+        except RuntimeError:
+            return "busy", None
     p = plain_path(code, f)
     if p.exists():
         return "plain", str(p)
@@ -447,13 +501,14 @@ def upload():
 def _get_valid_meta(code):
     """Meta laao, expiry check karo, secret verify karo. (resp, meta) return karta hai."""
     meta = load_meta(code)
+    # code exist karta hai ya nahi — attacker ko farak na pade (same jawab)
     if not meta:
-        return (jsonify({"error": "Link not found or expired."}), 404), None
+        return (jsonify({"error": "Link not found or expired."}), 401), None
     if is_expired(meta):
         delete_code(code)
-        return (jsonify({"error": "Link expired."}), 404), None
+        return (jsonify({"error": "Link not found or expired."}), 401), None
     if not authorized(meta):
-        return (jsonify({"error": "Invalid or missing secret key."}), 401), None
+        return (jsonify({"error": "Link not found or expired."}), 401), None
     return None, meta
 
 
@@ -503,6 +558,11 @@ def _serve(code, file_index, as_attachment):
         return jsonify({"error": "File not found."}), 404
 
     kind, path = resolve_file(code, target)
+    if kind == "busy":
+        r = jsonify({"error": "Server busy. Try again in a moment."})
+        r.status_code = 503
+        r.headers["Retry-After"] = "5"
+        return r
     if not path:
         return jsonify({"error": "File missing."}), 404
 
@@ -520,7 +580,11 @@ def _serve(code, file_index, as_attachment):
     if inline:
         resp.headers["Content-Disposition"] = "inline"
         # HTML/SVG/JS kabhi inline nahi khulenge, par extra safety
-        resp.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox"
+        resp.headers["Content-Security-Policy"] = (
+            "default-src 'none'; img-src 'self' data:; media-src 'self'; "
+            "object-src 'none'; frame-src 'none'; style-src 'unsafe-inline'; "
+            "sandbox; frame-ancestors " + FRAME_ANCESTORS
+        )
     else:
         resp.headers["Content-Disposition"] = (
             'attachment; filename="' + target["name"].replace('"', "_") + '"'
@@ -533,6 +597,7 @@ def _serve(code, file_index, as_attachment):
                 os.unlink(path)
             except OSError:
                 pass
+            temp_release(path)
 
     return resp
 

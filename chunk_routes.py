@@ -5,8 +5,9 @@ import struct
 from contextlib import contextmanager
 from flask import Response
 
-PART_SIZE = 1024 * 1024
-DOWNLOAD_PART = PART_SIZE * 4
+FRAME_BYTES = 1024 * 1024
+PART_SIZE = FRAME_BYTES * 4
+DOWNLOAD_PART = FRAME_BYTES * 4
 MAX_TOTAL = int(os.environ.get('FILEDROP_MAX_UPLOAD_BYTES', str(2 * 1024**3)))
 PENDING_TTL = 6 * 3600
 PENDING = UPLOAD_DIR / '.pending'
@@ -134,18 +135,27 @@ def chunk_session_part(sid, idx, offset):
             digest = hashlib.sha256(data).hexdigest()
             if offset == f['last_offset'] and secrets.compare_digest(digest, f['last_hash']):
                 return jsonify(received=f['received'])
-            expected = min(PART_SIZE, f['size'] - f['received'])
-            if offset != f['received'] or expected <= 0 or len(data) != expected:
+            remaining = f['size'] - f['received']
+            # Accept the old 1 MiB protocol and adaptive sizes as well as the
+            # new 4 MiB chunks. Only the final encryption frame may be short.
+            if (offset != f['received'] or remaining <= 0 or not data or
+                len(data) > min(PART_SIZE, remaining) or
+                (len(data) < remaining and len(data) % FRAME_BYTES)):
                 return jsonify(error='Unexpected chunk.', received=f['received']), 409
-            nonce = os.urandom(12)
-            ciphertext = _aes.encrypt(nonce, data, None)
             path = folder / (f['stored_name'] + '.enc')
+            added = 0
             with path.open('r+b') as out:
                 out.truncate(f['encrypted_bytes'])
                 out.seek(f['encrypted_bytes'])
-                out.write(nonce + struct.pack('>I', len(ciphertext)) + ciphertext)
+                # Keep on-disk AES-GCM frames exactly compatible with old links.
+                for frame_start in range(0, len(data), FRAME_BYTES):
+                    frame = data[frame_start:frame_start + FRAME_BYTES]
+                    nonce = os.urandom(12)
+                    ciphertext = _aes.encrypt(nonce, frame, None)
+                    out.write(nonce + struct.pack('>I', len(ciphertext)) + ciphertext)
+                    added += 16 + len(ciphertext)
                 out.flush()
-            f['encrypted_bytes'] += 16 + len(ciphertext)
+            f['encrypted_bytes'] += added
             f['received'] += len(data)
             f['last_offset'], f['last_hash'] = offset, digest
             _json_save(folder / 'state.json', state)

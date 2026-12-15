@@ -1,0 +1,11 @@
+FileDrop speed backend patch
+
+This archive is a PATCH for the backend from the prior FileDrop large-file release. It is not a complete standalone backend.
+
+1. Back up the existing backend repository.
+2. Extract this archive. Replace only chunk_routes.py in the root of the existing backend GitHub repository. Do not remove app.py or other files. Do not change the existing FILEDROP_KEY or other Render environment variables.
+3. Push the existing Render branch. Wait for the current Render service to deploy successfully. Existing code must already include the prior large-file chunk-session implementation. A failed deploy should be rolled back.
+4. Deploy the separate frontend speed archive to the existing Netlify project.
+5. Test both upload and download on the live site using a small file first. Then test a large file and compare checksums.
+
+The 4 MiB requests reduce request overhead; 1 MiB chunks are still accepted for compatibility. This change is not a guarantee of any speed or capacity. Render free service data on its filesystem can be lost on restart, redeploy, or spin-down.

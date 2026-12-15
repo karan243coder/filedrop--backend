@@ -1,0 +1,10 @@
+FileDrop backend update: deploy BEFORE the frontend update.
+
+1. Back up your existing Render GitHub repository and settings. This package contains the complete local backend variant; review before replacing an existing custom app.
+2. Extract this archive. Put app.py and chunk_routes.py together in the root of the existing backend repository, replacing app.py and adding chunk_routes.py. Keep other existing project files unless you intentionally update them. The included requirements.txt, Procfile, render.yaml and runtime.txt are the tested reference configuration.
+3. Push to the branch that your existing Render web service deploys. Do not create a new URL or service.
+4. Preserve all existing Render environment variables. FRONTEND_URL should be https://filedrops.netlify.app. FILEDROP_KEY must stay stable and secret across workers and deploys. Never commit it to the repository. If the existing key is absent, set a secure unique 32-byte hex or URL-safe base64 key privately in Render; changing an existing key makes old encrypted files unreadable.
+5. Wait for the Render deployment to succeed before deploying the new frontend. If it fails, roll back rather than deploying the frontend.
+6. After deploying both parts, test a small file and then your large file. Confirm original sizes and hashes. The 335 MiB test was a local proxy-simulator test, not a production Netlify/Render test.
+
+Render free service files are ephemeral: they may disappear on restart, redeploy, or spin-down, possibly before link expiry. The service's available disk and network limits still apply. Large-file support is not a guarantee of unlimited size or lifetime. Download progress uses a service worker and requires HTTPS and a compatible browser; the page must stay open during transfer. No third-party scripts are used.

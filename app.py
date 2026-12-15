@@ -41,10 +41,10 @@ except ImportError:                      # pragma: no cover
     AESGCM = None
 
 BASE_DIR = Path(__file__).resolve().parent
-UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR = Path(os.environ.get("FILEDROP_UPLOAD_DIR", str(BASE_DIR / "uploads")))
 STATIC_DIR = BASE_DIR / "static"
 STATIC_EXISTS = STATIC_DIR.exists()
-UPLOAD_DIR.mkdir(exist_ok=True)
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
 
@@ -703,6 +703,8 @@ def not_found(e):
 def server_error(e):
     return jsonify({"error": "Server error."}), 500
 
+
+exec(compile((BASE_DIR / "chunk_routes.py").read_bytes(), "chunk_routes.py", "exec"), globals())
 
 if __name__ == "__main__":
     cleanup_expired()
